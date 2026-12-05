@@ -80,26 +80,33 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
         .map(|_| MaybeUninit::uninit())
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    let raw_slice = Box::into_raw(v);
+    let ptr = raw_slice as *mut MaybeUninit<T>;
+    // Since capacity is a power of two, capacity-1 is a mask covering N elements overflowing when N elements have been added.
+    // Indexes are left growing indefinitely and naturally wrap around once the index increment reaches usize::MAX.
+    let mask = capacity - 1;
 
     let rb = Arc::new(RingBuffer {
-        // Keep the pointer to the boxed slice
-        ptr: Box::into_raw(v),
-        // Since capacity is a power of two, capacity-1 is a mask covering N elements overflowing when N elements have been added.
-        // Indexes are left growing indefinitely and naturally wrap around once the index increment reaches usize::MAX.
-        mask: capacity - 1,
+        // Keep the pointer to the boxed slice for deallocation in Drop
+        ptr: raw_slice,
+        mask,
         idx_r: CachePadded::new(AtomicUsize::new(0)),
         idx_w: CachePadded::new(AtomicUsize::new(0)),
     });
     (
         RingBufferWriter {
-            inner: rb.clone(),
-            cached_idx_r: 0,
+            ptr,
+            mask,
+            cached_max_idx_w: capacity,
             local_idx_w: 0,
+            inner: rb.clone(),
         },
         RingBufferReader {
-            inner: rb,
+            ptr,
+            mask,
             local_idx_r: 0,
             cached_idx_w: 0,
+            inner: rb,
         },
     )
 }
@@ -117,25 +124,6 @@ struct RingBuffer<T> {
     idx_w: CachePadded<AtomicUsize>,
 }
 
-impl<T> RingBuffer<T> {
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn get_unchecked_mut(&self, idx: usize) -> &mut MaybeUninit<T> {
-        // Safety: caller must ensure that `idx` is in a range that refers to
-        // an initialized slot when reading, or to a slot that may be written
-        // when writing. This helper performs unchecked indexing into the
-        // backing slice using the internal mask.
-        //
-        // We use raw pointer arithmetic here to avoid creating a `&mut` reference
-        // to the entire backing array, which would cause aliasing issues in Miri
-        // when both producer and consumer threads call this method concurrently.
-        // Instead, we create a reference only to the specific element we need.
-        unsafe {
-            let base = self.ptr as *mut MaybeUninit<T>;
-            &mut *base.add(idx & self.mask)
-        }
-    }
-}
-
 // The internal `RingBuffer` is stored inside an `Arc` and will be deallocated
 // when the last writer or reader handle is dropped (i.e., when the `Arc`
 // reference count reaches zero).
@@ -143,6 +131,7 @@ impl<T> Drop for RingBuffer<T> {
     fn drop(&mut self) {
         let mut idx_r = self.idx_r.load(Ordering::Acquire);
         let idx_w = self.idx_w.load(Ordering::Acquire);
+        let base = self.ptr as *mut MaybeUninit<T>;
 
         while idx_r != idx_w {
             // SAFETY: we are in Drop and we must clean up any elements still
@@ -150,9 +139,7 @@ impl<T> Drop for RingBuffer<T> {
             // consumer exist, and we're dropping the entire buffer, it is
             // safe to assume we can take ownership of remaining initialized
             // elements between `idx_r` and `idx_w`.
-            let t = unsafe {
-                mem::replace(self.get_unchecked_mut(idx_r), MaybeUninit::uninit()).assume_init()
-            };
+            let t = unsafe { base.add(idx_r & self.mask).read().assume_init() };
             mem::drop(t);
             idx_r = idx_r.wrapping_add(1);
         }
@@ -170,9 +157,13 @@ impl<T> Drop for RingBuffer<T> {
 
 /// Writer handle of the ringbuffer.
 pub struct RingBufferWriter<T> {
-    inner: Arc<RingBuffer<T>>,
-    cached_idx_r: usize,
+    ptr: *mut MaybeUninit<T>,
+    mask: usize,
+    // Maximum write index (`cached_idx_r + capacity`) before the buffer is full.
+    cached_max_idx_w: usize,
     local_idx_w: usize,
+    // Kept last so the backing allocation is only freed after all other fields.
+    inner: Arc<RingBuffer<T>>,
 }
 
 unsafe impl<T: Send> Send for RingBufferWriter<T> {}
@@ -180,8 +171,16 @@ unsafe impl<T: Sync> Sync for RingBufferWriter<T> {}
 
 impl<T> RingBufferWriter<T> {
     /// Returns the capacity (number of slots) of the ringbuffer.
+    #[inline]
     pub fn capacity(&self) -> usize {
-        self.inner.ptr.len()
+        self.mask + 1
+    }
+
+    #[cold]
+    fn refresh_cached_max_idx_w(&mut self) -> bool {
+        let idx_r = self.inner.idx_r.load(Ordering::Acquire);
+        self.cached_max_idx_w = idx_r.wrapping_add(self.capacity());
+        self.local_idx_w == self.cached_max_idx_w
     }
 
     /// Push an element into the RingBuffer.
@@ -194,11 +193,10 @@ impl<T> RingBufferWriter<T> {
             return Some(t);
         }
 
-        // Insert the element in the ringbuffer
-        let _ = mem::replace(
-            unsafe { self.inner.get_unchecked_mut(self.local_idx_w) },
-            MaybeUninit::new(t),
-        );
+        // Insert the element in the ringbuffer.
+        // SAFETY: `slot` is in bounds and owned by the producer.
+        let slot = self.local_idx_w & self.mask;
+        unsafe { self.ptr.add(slot).write(MaybeUninit::new(t)) };
 
         // Let's increment the counter and let it grow indefinitely and potentially overflow resetting it to 0.
         self.local_idx_w = self.local_idx_w.wrapping_add(1);
@@ -211,14 +209,10 @@ impl<T> RingBufferWriter<T> {
     #[inline]
     pub fn is_full(&mut self) -> bool {
         // Check if the ringbuffer is potentially full.
-        // This happens when the difference between the write and read indexes equals
-        // the ringbuffer capacity. Note that the write and read indexes are left growing
-        // indefinitely, so we need to compute the difference by accounting for any eventual
-        // overflow. This requires wrapping the subtraction operation.
-        if self.local_idx_w.wrapping_sub(self.cached_idx_r) == self.inner.ptr.len() {
-            self.cached_idx_r = self.inner.idx_r.load(Ordering::Acquire);
-            // Check if the ringbuffer is really full
-            self.local_idx_w.wrapping_sub(self.cached_idx_r) == self.inner.ptr.len()
+        // `cached_max_idx_w` holds `cached_idx_r.wrapping_add(capacity)`, so a single
+        // equality check suffices on the fast path.
+        if self.local_idx_w == self.cached_max_idx_w {
+            self.refresh_cached_max_idx_w()
         } else {
             false
         }
@@ -227,9 +221,12 @@ impl<T> RingBufferWriter<T> {
 
 /// Reader handle of the ringbuffer.
 pub struct RingBufferReader<T> {
-    inner: Arc<RingBuffer<T>>,
+    ptr: *mut MaybeUninit<T>,
+    mask: usize,
     local_idx_r: usize,
     cached_idx_w: usize,
+    // Kept last so the backing allocation is only freed after all other fields.
+    inner: Arc<RingBuffer<T>>,
 }
 
 unsafe impl<T: Send> Send for RingBufferReader<T> {}
@@ -237,8 +234,15 @@ unsafe impl<T: Sync> Sync for RingBufferReader<T> {}
 
 impl<T> RingBufferReader<T> {
     /// Returns the capacity (number of slots) of the ringbuffer.
+    #[inline]
     pub fn capacity(&self) -> usize {
-        self.inner.ptr.len()
+        self.mask + 1
+    }
+
+    #[cold]
+    fn refresh_cached_idx_w(&mut self) -> bool {
+        self.cached_idx_w = self.inner.idx_w.load(Ordering::Acquire);
+        self.local_idx_r == self.cached_idx_w
     }
 
     /// Pull an element from the ringbuffer.
@@ -251,14 +255,10 @@ impl<T> RingBufferReader<T> {
             return None;
         }
 
-        // Remove the element from the ringbuffer
-        let t = unsafe {
-            mem::replace(
-                self.inner.get_unchecked_mut(self.local_idx_r),
-                MaybeUninit::uninit(),
-            )
-            .assume_init()
-        };
+        // Remove the element from the ringbuffer.
+        // SAFETY: `slot` is in bounds and initialized by the producer.
+        let slot = self.local_idx_r & self.mask;
+        let t = unsafe { self.ptr.add(slot).read().assume_init() };
         // Let's increment the counter and let it grow indefinitely
         // and potentially overflow resetting it to 0.
         self.local_idx_r = self.local_idx_r.wrapping_add(1);
@@ -277,11 +277,8 @@ impl<T> RingBufferReader<T> {
             return None;
         }
 
-        Some(unsafe {
-            self.inner
-                .get_unchecked_mut(self.local_idx_r)
-                .assume_init_ref()
-        })
+        let slot = self.local_idx_r & self.mask;
+        Some(unsafe { (*self.ptr.add(slot)).assume_init_ref() })
     }
 
     /// Peek a mutable element from the ringbuffer without pulling it out.
@@ -294,11 +291,8 @@ impl<T> RingBufferReader<T> {
             return None;
         }
 
-        Some(unsafe {
-            self.inner
-                .get_unchecked_mut(self.local_idx_r)
-                .assume_init_mut()
-        })
+        let slot = self.local_idx_r & self.mask;
+        Some(unsafe { (*self.ptr.add(slot)).assume_init_mut() })
     }
 
     /// Check if the ringbuffer is empty.
@@ -306,10 +300,7 @@ impl<T> RingBufferReader<T> {
     pub fn is_empty(&mut self) -> bool {
         // Check if the ringbuffer is potentially empty
         if self.local_idx_r == self.cached_idx_w {
-            // Update the write index
-            self.cached_idx_w = self.inner.idx_w.load(Ordering::Acquire);
-            // Check if the ringbuffer is really empty
-            self.local_idx_r == self.cached_idx_w
+            self.refresh_cached_idx_w()
         } else {
             false
         }
