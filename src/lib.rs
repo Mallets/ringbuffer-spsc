@@ -51,13 +51,28 @@ use core::{
 use crossbeam_utils::CachePadded;
 
 #[cfg(not(loom))]
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use loom::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_pointer_width = "64")]
+type Index = u32;
+#[cfg(not(target_pointer_width = "64"))]
+type Index = usize;
+
+#[cfg(all(not(loom), target_pointer_width = "64"))]
+use core::sync::atomic::AtomicU32 as AtomicIndex;
+#[cfg(all(not(loom), not(target_pointer_width = "64")))]
+use core::sync::atomic::AtomicUsize as AtomicIndex;
+
+#[cfg(all(loom, target_pointer_width = "64"))]
+use loom::sync::atomic::AtomicU32 as AtomicIndex;
+#[cfg(all(loom, not(target_pointer_width = "64")))]
+use loom::sync::atomic::AtomicUsize as AtomicIndex;
 
 /// Maximum supported capacity (`2^31` on 64-bit, `2^(BITS - 2)` on <= 32-bit targets),
-/// ensuring power-of-two wraparound fits in 32-bit indices and stays within `isize::MAX`.
+/// ensuring power-of-two wraparound fits in [`Index`] and stays within `isize::MAX`.
 const MAX_CAPACITY: usize = if usize::BITS > 32 {
     1usize << 31
 } else {
@@ -89,16 +104,16 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
         .map(|_| MaybeUninit::<T>::uninit())
         .collect::<Vec<_>>()
         .into_boxed_slice();
-    // Since capacity is a power of two <= 2^31, capacity-1 is a mask covering N elements
-    // and wrapping u32 arithmetic naturally aligns with the power-of-two capacity.
-    let mask = (capacity - 1) as u32;
+    // Since capacity is a power of two <= MAX_CAPACITY, capacity-1 is a mask covering N elements
+    // and wrapping `Index` arithmetic naturally aligns with the power-of-two capacity.
+    let mask = (capacity - 1) as Index;
 
     // Allocate `RingBuffer` before converting `v` to a raw pointer so `v` cannot leak
     // if the second allocation unwinds.
     let inner = NonNull::from(Box::leak(Box::new(RingBuffer {
-        idx_r: AtomicU32::new(0),
+        idx_r: AtomicIndex::new(0),
         other_dropped: AtomicBool::new(false),
-        idx_w: CachePadded::new(AtomicU32::new(0)),
+        idx_w: CachePadded::new(AtomicIndex::new(0)),
     })));
     let ptr = Box::into_raw(v) as *mut MaybeUninit<T>;
     (
@@ -106,7 +121,7 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
             ptr,
             inner,
             mask,
-            cached_max_idx_w: capacity as u32,
+            cached_max_idx_w: capacity as Index,
             local_idx_w: 0,
         },
         RingBufferReader {
@@ -122,24 +137,24 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
 /// Internal synchronization state shared between the single writer and single reader.
 ///
 /// `idx_w` is `CachePadded` so `idx_r` and `idx_w` always occupy two distinct cache-padded
-/// regions while keeping total heap size to `2 * size_of::<CachePadded<AtomicU32>>()`
+/// regions while keeping total heap size to `2 * size_of::<CachePadded<AtomicIndex>>()`
 /// (256 B on x86_64 and aarch64, half the 512 B of `Arc<RingBuffer>`).
 /// `other_dropped` is only touched in `Drop`, so sharing `idx_r`'s line causes zero hot-path
 /// false sharing.
 struct RingBuffer {
-    idx_r: AtomicU32,
+    idx_r: AtomicIndex,
     other_dropped: AtomicBool,
-    idx_w: CachePadded<AtomicU32>,
+    idx_w: CachePadded<AtomicIndex>,
 }
 
 /// Writer handle of the ringbuffer.
 pub struct RingBufferWriter<T> {
     ptr: *mut MaybeUninit<T>,
     inner: NonNull<RingBuffer>,
-    mask: u32,
+    mask: Index,
     // Maximum write index (`cached_idx_r + capacity`) before the buffer is full.
-    cached_max_idx_w: u32,
-    local_idx_w: u32,
+    cached_max_idx_w: Index,
+    local_idx_w: Index,
 }
 
 unsafe impl<T: Send> Send for RingBufferWriter<T> {}
@@ -212,9 +227,9 @@ impl<T> RingBufferWriter<T> {
 pub struct RingBufferReader<T> {
     ptr: *mut MaybeUninit<T>,
     inner: NonNull<RingBuffer>,
-    mask: u32,
-    local_idx_r: u32,
-    cached_idx_w: u32,
+    mask: Index,
+    local_idx_r: Index,
+    cached_idx_w: Index,
 }
 
 unsafe impl<T: Send> Send for RingBufferReader<T> {}
@@ -306,7 +321,7 @@ impl<T> RingBufferReader<T> {
 
 #[cold]
 #[inline(never)]
-unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: u32) {
+unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: Index) {
     let rb = Box::from_raw(inner.as_ptr());
     let capacity = (mask as usize) + 1;
     let slice = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, capacity));
@@ -317,9 +332,9 @@ unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, ma
     // if an element's `Drop` panics while unwinding.
     struct DropGuard<T> {
         slice: Box<[MaybeUninit<T>]>,
-        idx_r: u32,
-        idx_w: u32,
-        mask: u32,
+        idx_r: Index,
+        idx_w: Index,
+        mask: Index,
     }
 
     impl<T> Drop for DropGuard<T> {
@@ -362,7 +377,7 @@ mod tests {
             assert_eq!(mem::size_of::<RingBufferReader<usize>>(), 32);
             assert_eq!(
                 mem::size_of::<RingBuffer>(),
-                2 * mem::size_of::<CachePadded<AtomicU32>>()
+                2 * mem::size_of::<CachePadded<AtomicIndex>>()
             );
         }
     }
