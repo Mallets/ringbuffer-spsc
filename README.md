@@ -51,11 +51,9 @@ To run it locally:
 cargo run --release --example throughput
 ```
 
-Provides `~520M elem/s` of sustained throughput when benchmarking the example on an Apple M4, 32 GB of RAM:
+Provides `~1.17B elem/s` of sustained throughput when benchmarking the example on an Apple M4 Max:
 
 ```sh
-531933452 elem/s
-531134948 elem/s
-528573235 elem/s
-529276820 elem/s
+1171414478 elem/s
+1168805935 elem/s
 ```
