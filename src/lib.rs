@@ -71,13 +71,9 @@ use loom::sync::atomic::AtomicU32 as AtomicIndex;
 #[cfg(all(loom, not(target_pointer_width = "64")))]
 use loom::sync::atomic::AtomicUsize as AtomicIndex;
 
-/// Maximum supported capacity (`2^31` on 64-bit, `2^(BITS - 2)` on <= 32-bit targets),
-/// ensuring power-of-two wraparound fits in [`Index`] and stays within `isize::MAX`.
-const MAX_CAPACITY: usize = if usize::BITS > 32 {
-    1usize << 31
-} else {
-    1usize << (usize::BITS - 2)
-};
+/// Maximum power-of-two capacity supported by the index counters.
+/// Non-zero-sized elements are additionally subject to `Vec`'s allocation byte-size limit.
+const MAX_CAPACITY: Index = 1 << (Index::BITS - 1);
 
 /// Create a new ringbuffer with a fixed capacity.
 ///
@@ -95,7 +91,7 @@ const MAX_CAPACITY: usize = if usize::BITS > 32 {
 pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<T>) {
     assert!(capacity.is_power_of_two(), "Capacity must be a power of 2");
     assert!(
-        capacity <= MAX_CAPACITY,
+        capacity <= MAX_CAPACITY as usize,
         "Capacity must be at most {MAX_CAPACITY}"
     );
 
