@@ -57,6 +57,12 @@ jobs:
       - name: Run cargo test
         run: cargo test --all-features
 
+      - name: Run loom tests
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: --cfg loom
+        run: cargo test --release --test loom
+
   toml:
     name: Format (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
