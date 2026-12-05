@@ -56,9 +56,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Maximum supported capacity (`2^31`), ensuring power-of-two wraparound fits in 32-bit
-/// indices so writer/reader handles stay 32 bytes each on 64-bit targets.
-const MAX_CAPACITY: usize = 1usize << 31;
+/// Maximum supported capacity (`2^31` on 64-bit, `2^(BITS - 2)` on <= 32-bit targets),
+/// ensuring power-of-two wraparound fits in 32-bit indices and stays within `isize::MAX`.
+const MAX_CAPACITY: usize = if usize::BITS > 32 {
+    1usize << 31
+} else {
+    1usize << (usize::BITS - 2)
+};
 
 /// Create a new ringbuffer with a fixed capacity.
 ///
@@ -85,16 +89,18 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
         .map(|_| MaybeUninit::<T>::uninit())
         .collect::<Vec<_>>()
         .into_boxed_slice();
-    let ptr = Box::into_raw(v) as *mut MaybeUninit<T>;
     // Since capacity is a power of two <= 2^31, capacity-1 is a mask covering N elements
     // and wrapping u32 arithmetic naturally aligns with the power-of-two capacity.
     let mask = (capacity - 1) as u32;
 
+    // Allocate `RingBuffer` before converting `v` to a raw pointer so `v` cannot leak
+    // if the second allocation unwinds.
     let inner = NonNull::from(Box::leak(Box::new(RingBuffer {
         idx_r: AtomicU32::new(0),
         other_dropped: AtomicBool::new(false),
         idx_w: CachePadded::new(AtomicU32::new(0)),
     })));
+    let ptr = Box::into_raw(v) as *mut MaybeUninit<T>;
     (
         RingBufferWriter {
             ptr,
@@ -115,39 +121,15 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
 
 /// Internal synchronization state shared between the single writer and single reader.
 ///
-/// `idx_w` is `CachePadded` so `idx_r` and `idx_w` always occupy two distinct cache lines
-/// while keeping the total heap size to exactly 2 cache lines (128 B on x86_64, 256 B on ARM64).
+/// `idx_w` is `CachePadded` so `idx_r` and `idx_w` always occupy two distinct cache-padded
+/// regions while keeping total heap size to `2 * size_of::<CachePadded<AtomicU32>>()`
+/// (256 B on x86_64 and aarch64, half the 512 B of `Arc<RingBuffer>`).
 /// `other_dropped` is only touched in `Drop`, so sharing `idx_r`'s line causes zero hot-path
 /// false sharing.
 struct RingBuffer {
     idx_r: AtomicU32,
     other_dropped: AtomicBool,
     idx_w: CachePadded<AtomicU32>,
-}
-
-#[inline]
-unsafe fn drop_handle<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: u32) {
-    // `swap(true, AcqRel)`:
-    // - First handle to drop observes `false` and releases all prior writes.
-    // - Second handle to drop observes `true`, acquires those writes, and exclusively
-    //   drops remaining elements and reclaims both heap allocations.
-    if !inner.as_ref().other_dropped.swap(true, Ordering::AcqRel) {
-        return;
-    }
-
-    let rb = Box::from_raw(inner.as_ptr());
-    let mut idx_r = rb.idx_r.load(Ordering::Relaxed);
-    let idx_w = rb.idx_w.load(Ordering::Relaxed);
-
-    while idx_r != idx_w {
-        let t = ptr.add((idx_r & mask) as usize).read().assume_init();
-        mem::drop(t);
-        idx_r = idx_r.wrapping_add(1);
-    }
-
-    let capacity = (mask as usize) + 1;
-    mem::drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, capacity)));
-    mem::drop(rb);
 }
 
 /// Writer handle of the ringbuffer.
@@ -165,7 +147,18 @@ unsafe impl<T: Sync> Sync for RingBufferWriter<T> {}
 
 impl<T> Drop for RingBufferWriter<T> {
     fn drop(&mut self) {
-        unsafe { drop_handle(self.inner, self.ptr, self.mask) };
+        // `swap(true, AcqRel)`:
+        // - First handle to drop observes `false` and releases all prior writes.
+        // - Second handle to drop observes `true`, acquires those writes, and exclusively
+        //   drops remaining elements and reclaims both heap allocations.
+        if unsafe {
+            self.inner
+                .as_ref()
+                .other_dropped
+                .swap(true, Ordering::AcqRel)
+        } {
+            unsafe { drop_inner(self.inner, self.ptr, self.mask) };
+        }
     }
 }
 
@@ -229,7 +222,14 @@ unsafe impl<T: Sync> Sync for RingBufferReader<T> {}
 
 impl<T> Drop for RingBufferReader<T> {
     fn drop(&mut self) {
-        unsafe { drop_handle(self.inner, self.ptr, self.mask) };
+        if unsafe {
+            self.inner
+                .as_ref()
+                .other_dropped
+                .swap(true, Ordering::AcqRel)
+        } {
+            unsafe { drop_inner(self.inner, self.ptr, self.mask) };
+        }
     }
 }
 
@@ -302,6 +302,52 @@ impl<T> RingBufferReader<T> {
             false
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: u32) {
+    let rb = Box::from_raw(inner.as_ptr());
+    let capacity = (mask as usize) + 1;
+    let slice = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, capacity));
+    let idx_r = rb.idx_r.load(Ordering::Relaxed);
+    let idx_w = rb.idx_w.load(Ordering::Relaxed);
+
+    // Ensures remaining elements and the backing slice are still dropped/freed
+    // if an element's `Drop` panics while unwinding.
+    struct DropGuard<T> {
+        slice: Box<[MaybeUninit<T>]>,
+        idx_r: u32,
+        idx_w: u32,
+        mask: u32,
+    }
+
+    impl<T> Drop for DropGuard<T> {
+        fn drop(&mut self) {
+            while self.idx_r != self.idx_w {
+                let slot = (self.idx_r & self.mask) as usize;
+                self.idx_r = self.idx_r.wrapping_add(1);
+                unsafe {
+                    self.slice.get_unchecked_mut(slot).assume_init_drop();
+                }
+            }
+        }
+    }
+
+    let mut guard = DropGuard {
+        slice,
+        idx_r,
+        idx_w,
+        mask,
+    };
+    while guard.idx_r != guard.idx_w {
+        let slot = (guard.idx_r & guard.mask) as usize;
+        // Advance `idx_r` before dropping so a panicking `Drop` is never invoked twice.
+        guard.idx_r = guard.idx_r.wrapping_add(1);
+        guard.slice.get_unchecked_mut(slot).assume_init_drop();
+    }
+    mem::drop(guard);
+    mem::drop(rb);
 }
 
 #[cfg(all(test, not(loom)))]
