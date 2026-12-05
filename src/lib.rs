@@ -43,12 +43,21 @@
 #![no_std]
 extern crate alloc;
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{
-    mem::{self, MaybeUninit},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::{boxed::Box, vec::Vec};
+use core::mem::{self, MaybeUninit};
 use crossbeam_utils::CachePadded;
+
+#[cfg(not(loom))]
+use {
+    alloc::sync::Arc,
+    core::sync::atomic::{AtomicUsize, Ordering},
+};
+
+#[cfg(loom)]
+use loom::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 /// Create a new ringbuffer with a fixed capacity.
 ///
