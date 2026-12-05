@@ -166,12 +166,9 @@ impl<T> Drop for RingBufferWriter<T> {
         // - First handle to drop observes `false` and releases all prior writes.
         // - Second handle to drop observes `true`, acquires those writes, and exclusively
         //   drops remaining elements and reclaims both heap allocations.
-        if unsafe {
-            self.inner
-                .as_ref()
-                .other_dropped
-                .swap(true, Ordering::AcqRel)
-        } {
+        let inner = unsafe { self.inner.as_ref() };
+        let is_last = inner.other_dropped.swap(true, Ordering::AcqRel);
+        if is_last {
             unsafe { drop_inner(self.inner, self.ptr, self.mask) };
         }
     }
@@ -205,9 +202,8 @@ impl<T> RingBufferWriter<T> {
         unsafe { self.ptr.add(slot).write(MaybeUninit::new(t)) };
 
         self.local_idx_w = self.local_idx_w.wrapping_add(1);
-        unsafe { self.inner.as_ref() }
-            .idx_w
-            .store(self.local_idx_w, Ordering::Release);
+        let inner = unsafe { self.inner.as_ref() };
+        inner.idx_w.store(self.local_idx_w, Ordering::Release);
 
         None
     }
@@ -237,12 +233,9 @@ unsafe impl<T: Sync> Sync for RingBufferReader<T> {}
 
 impl<T> Drop for RingBufferReader<T> {
     fn drop(&mut self) {
-        if unsafe {
-            self.inner
-                .as_ref()
-                .other_dropped
-                .swap(true, Ordering::AcqRel)
-        } {
+        let inner = unsafe { self.inner.as_ref() };
+        let is_last = inner.other_dropped.swap(true, Ordering::AcqRel);
+        if is_last {
             unsafe { drop_inner(self.inner, self.ptr, self.mask) };
         }
     }
@@ -275,9 +268,8 @@ impl<T> RingBufferReader<T> {
         let t = unsafe { self.ptr.add(slot).read().assume_init() };
 
         self.local_idx_r = self.local_idx_r.wrapping_add(1);
-        unsafe { self.inner.as_ref() }
-            .idx_r
-            .store(self.local_idx_r, Ordering::Release);
+        let inner = unsafe { self.inner.as_ref() };
+        inner.idx_r.store(self.local_idx_r, Ordering::Release);
 
         Some(t)
     }
