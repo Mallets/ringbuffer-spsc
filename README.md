@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/License-EPL%202.0-blue)](https://choosealicense.com/licenses/epl-2.0/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-A fast `#[no_std]` single-producer single-consumer (SPSC) ring buffer designed for low-latency and high-throughput scenarios.
+A fast `#![no_std]` (with `alloc`) single-producer single-consumer (SPSC) ring buffer designed for low-latency and high-throughput scenarios.
 
 For performance reasons, the buffer's capacity must be a power of two. Using a power-of-two capacity lets the implementation wrap indices with a simple bitmask instead of using a slower modulo operation. This reduces computational overhead and improves throughput.
 
@@ -34,7 +34,9 @@ fn main() {
     loop {
         match reader.pull() {
             // We have got an element, do something
-            Some(t) => std::hint::blackbox(t),
+            Some(t) => {
+                std::hint::black_box(t);
+            }
             // The ringbuffer is empty, yield the thread
             None => std::thread::yield_now(),
         }
