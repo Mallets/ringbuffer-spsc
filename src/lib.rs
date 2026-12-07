@@ -6,9 +6,9 @@
 //!
 //! Important design points:
 //! - The ringbuffer capacity is specified at runtime via the [`ringbuffer`] constructor
-//!   and **must be a power of two** (up to `2^31`). The implementation uses a bitmask to wrap
-//!   indices which is much faster than a modulo operation and reduces runtime
-//!   overhead in hot paths.
+//!   and **must be a power of two** (up to `2^31` on 32/64-bit targets, `2^15` on 16-bit).
+//!   The implementation uses a bitmask to wrap indices which is much faster than a modulo
+//!   operation and reduces runtime overhead in hot paths.
 //! - The API is non-blocking: [`RingBufferWriter::push`] returns `Some(T)` immediately when the
 //!   buffer is full (giving back ownership of the value), and [`RingBufferReader::pull`] returns
 //!   `None` immediately when the buffer is empty. Typical usage is to yield or
@@ -79,7 +79,7 @@ const MAX_CAPACITY: Index = 1 << (Index::BITS - 1);
 ///
 /// # Panics
 ///
-/// Panics if *capacity* is not a power of two or exceeds `2^31`.
+/// Panics if *capacity* is not a power of two or exceeds `2^31` (`2^15` on 16-bit targets).
 ///
 /// This requirement enables a fast bitmask wrap for indices which avoids the cost of `mod`
 /// in the hot path.
@@ -95,7 +95,6 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
         "Capacity must be at most {MAX_CAPACITY}"
     );
 
-    // Inner container
     let v = (0..capacity)
         .map(|_| MaybeUninit::<T>::uninit())
         .collect::<Vec<_>>()
@@ -132,11 +131,9 @@ pub fn ringbuffer<T>(capacity: usize) -> (RingBufferWriter<T>, RingBufferReader<
 
 /// Internal synchronization state shared between the single writer and single reader.
 ///
-/// `idx_w` is `CachePadded` so `idx_r` and `idx_w` always occupy two distinct cache-padded
-/// regions while keeping total heap size to `2 * size_of::<CachePadded<AtomicIndex>>()`
-/// (256 B on x86_64 and aarch64, half the 512 B of `Arc<RingBuffer>`).
-/// `other_dropped` is only touched in `Drop`, so sharing `idx_r`'s line causes zero hot-path
-/// false sharing.
+/// `idx_w` is `CachePadded` so `idx_r` and `idx_w` always occupy distinct cache-padded
+/// regions. `other_dropped` is only touched on drop, so sharing `idx_r`'s line causes no
+/// hot-path false sharing.
 struct RingBuffer {
     idx_r: AtomicIndex,
     other_dropped: AtomicBool,
@@ -158,10 +155,6 @@ unsafe impl<T: Sync> Sync for RingBufferWriter<T> {}
 
 impl<T> Drop for RingBufferWriter<T> {
     fn drop(&mut self) {
-        // `swap(true, AcqRel)`:
-        // - First handle to drop observes `false` and releases all prior writes.
-        // - Second handle to drop observes `true`, acquires those writes, and exclusively
-        //   drops remaining elements and reclaims both heap allocations.
         let inner = unsafe { self.inner.as_ref() };
         let is_last = inner.other_dropped.swap(true, Ordering::AcqRel);
         if is_last {
@@ -184,7 +177,7 @@ impl<T> RingBufferWriter<T> {
         self.local_idx_w == self.cached_max_idx_w
     }
 
-    /// Push an element into the RingBuffer.
+    /// Push an element into the ringbuffer.
     ///
     /// Returns `Some(T)` when the buffer is full (giving back ownership of the value), otherwise returns `None` on success.
     #[inline]
@@ -204,7 +197,7 @@ impl<T> RingBufferWriter<T> {
         None
     }
 
-    /// Check if the RingBuffer is full.
+    /// Check if the ringbuffer is full.
     #[inline]
     pub fn is_full(&mut self) -> bool {
         if self.local_idx_w == self.cached_max_idx_w {
@@ -307,6 +300,13 @@ impl<T> RingBufferReader<T> {
     }
 }
 
+/// Drops any remaining initialized elements and frees both heap allocations.
+///
+/// # Safety
+/// Must be called at most once, by the second handle to drop after observing `true` from
+/// `other_dropped.swap(true, Ordering::AcqRel)`. That `AcqRel` swap establishes exclusive
+/// ownership and synchronizes with the first handle's prior writes, making the `Relaxed`
+/// index loads and `Box::from_raw` reclamations sound.
 #[cold]
 #[inline(never)]
 unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: Index) {
