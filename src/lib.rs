@@ -45,7 +45,7 @@ extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
 };
 use crossbeam_utils::CachePadded;
@@ -312,45 +312,15 @@ impl<T> RingBufferReader<T> {
 unsafe fn drop_inner<T>(inner: NonNull<RingBuffer>, ptr: *mut MaybeUninit<T>, mask: Index) {
     let rb = Box::from_raw(inner.as_ptr());
     let capacity = (mask as usize) + 1;
-    let slice = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, capacity));
-    let idx_r = rb.idx_r.load(Ordering::Relaxed);
+    let mut slice = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, capacity));
+    let mut idx_r = rb.idx_r.load(Ordering::Relaxed);
     let idx_w = rb.idx_w.load(Ordering::Relaxed);
 
-    // Ensures remaining elements and the backing slice are still dropped/freed
-    // if an element's `Drop` panics while unwinding.
-    struct DropGuard<T> {
-        slice: Box<[MaybeUninit<T>]>,
-        idx_r: Index,
-        idx_w: Index,
-        mask: Index,
+    while idx_r != idx_w {
+        let slot = (idx_r & mask) as usize;
+        slice.get_unchecked_mut(slot).assume_init_drop();
+        idx_r = idx_r.wrapping_add(1);
     }
-
-    impl<T> Drop for DropGuard<T> {
-        fn drop(&mut self) {
-            while self.idx_r != self.idx_w {
-                let slot = (self.idx_r & self.mask) as usize;
-                self.idx_r = self.idx_r.wrapping_add(1);
-                unsafe {
-                    self.slice.get_unchecked_mut(slot).assume_init_drop();
-                }
-            }
-        }
-    }
-
-    let mut guard = DropGuard {
-        slice,
-        idx_r,
-        idx_w,
-        mask,
-    };
-    while guard.idx_r != guard.idx_w {
-        let slot = (guard.idx_r & guard.mask) as usize;
-        // Advance `idx_r` before dropping so a panicking `Drop` is never invoked twice.
-        guard.idx_r = guard.idx_r.wrapping_add(1);
-        guard.slice.get_unchecked_mut(slot).assume_init_drop();
-    }
-    mem::drop(guard);
-    mem::drop(rb);
 }
 
 #[cfg(all(test, not(loom)))]
@@ -361,11 +331,11 @@ mod tests {
     fn layout_sizes() {
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(mem::size_of::<RingBufferWriter<usize>>(), 32);
-            assert_eq!(mem::size_of::<RingBufferReader<usize>>(), 32);
+            assert_eq!(core::mem::size_of::<RingBufferWriter<usize>>(), 32);
+            assert_eq!(core::mem::size_of::<RingBufferReader<usize>>(), 32);
             assert_eq!(
-                mem::size_of::<RingBuffer>(),
-                2 * mem::size_of::<CachePadded<AtomicIndex>>()
+                core::mem::size_of::<RingBuffer>(),
+                2 * core::mem::size_of::<CachePadded<AtomicIndex>>()
             );
         }
     }
