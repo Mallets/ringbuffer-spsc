@@ -94,3 +94,21 @@ jobs:
       - name: Check TOML formatting (taplo)
         if: ${{ !contains(matrix.os, 'windows') }}
         run: taplo fmt --check --diff
+
+  miri:
+    name: Miri (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install nightly toolchain with miri
+        run: rustup toolchain install nightly --component miri
+
+      - name: Setup rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+
+      - name: Run miri tests
+        run: cargo +nightly miri test --test verify -- --skip it_works
