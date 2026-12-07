@@ -34,9 +34,7 @@ fn main() {
     loop {
         match reader.pull() {
             // We have got an element, do something
-            Some(t) => {
-                std::hint::black_box(t);
-            }
+            Some(t) => std::hint::black_box(t),
             // The ringbuffer is empty, yield the thread
             None => std::thread::yield_now(),
         }
